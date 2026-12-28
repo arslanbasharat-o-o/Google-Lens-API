@@ -32,6 +32,7 @@ export class JobStore {
     private readonly now: () => number = Date.now,
     private readonly persistence?: JobPersistence,
     private readonly imageStore?: ImageStoreContract,
+    private readonly onPersistenceError?: (error: unknown) => void,
   ) {}
 
   /** Restore durable jobs before the worker pool starts consuming work. */
@@ -102,8 +103,8 @@ export class JobStore {
       createdAt: now,
       updatedAt: now,
     };
-    this.jobs.set(job.id, job);
     if (imageId) this.imageStore?.retain(imageId);
+    this.jobs.set(job.id, job);
     if (batchId) {
       const batch = this.batches.get(batchId);
       batch?.jobIds.push(job.id);
@@ -365,15 +366,20 @@ export class JobStore {
 
   private schedulePersistence(key: string, operationFactory: () => Promise<void>): void {
     const previous = this.persistenceChains.get(key) ?? Promise.resolve();
-    const operation = previous
-      .then(operationFactory)
+    // Writes for one key stay ordered, but a failed write must not cancel the
+    // ones queued behind it: each write stores the record's current state, so
+    // the next one also repairs what the failed one missed.
+    const operation = previous.then(operationFactory, operationFactory);
     this.persistenceChains.set(key, operation);
     this.pendingPersistence.add(operation);
     const cleanup = (): void => {
       this.pendingPersistence.delete(operation);
       if (this.persistenceChains.get(key) === operation) this.persistenceChains.delete(key);
     };
-    void operation.then(cleanup, cleanup);
+    void operation.then(cleanup, (error: unknown) => {
+      cleanup();
+      this.onPersistenceError?.(error);
+    });
   }
 
   private releaseImage(job: JobRecord): void {
@@ -381,7 +387,13 @@ export class JobStore {
     // but not the uploaded bytes. This prevents the status store from
     // extending the lifetime of potentially large request bodies.
     job.image.bytes = Buffer.alloc(0);
-    if (job.imageId) this.imageStore?.release(job.imageId);
+    if (!job.imageId) return;
+    try {
+      this.imageStore?.release(job.imageId);
+    } catch {
+      // A lease that could not be released only delays retention cleanup. It
+      // must not stop the terminal state from being announced and persisted.
+    }
   }
 
   private isoNow(): string {

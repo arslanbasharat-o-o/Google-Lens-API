@@ -6,10 +6,11 @@ import type { ResultCache } from '../services/cache.js';
 import { Metrics } from '../services/metrics.js';
 import { JobStore } from '../storage/job-store.js';
 import type { ImageStoreContract } from '../storage/image-store.js';
-import type { JobQueue } from '../queue/types.js';
+import type { JobQueue, QueueTask } from '../queue/types.js';
 
 export class WorkerPool {
   private static readonly MAX_CHALLENGE_COOLDOWNS = 1_000;
+  private static readonly MAX_DEQUEUE_BACKOFF_MS = 1_000;
   private readonly workers: Promise<void>[] = [];
   private running = 0;
   private started = false;
@@ -70,17 +71,43 @@ export class WorkerPool {
   }
 
   private async workerLoop(): Promise<void> {
+    // One bad task or a transient queue error must not end this loop: nothing
+    // restarts it, so the pool would silently lose capacity.
     while (!this.stopping) {
-      const task = await this.queue.dequeue();
+      let task: QueueTask | undefined;
+      try {
+        task = await this.queue.dequeue();
+      } catch {
+        if (this.stopping) return;
+        this.metrics.increment('worker_loop_errors');
+        await sleep(Math.min(Math.max(1, this.retryBaseMs), WorkerPool.MAX_DEQUEUE_BACKOFF_MS));
+        continue;
+      }
       if (!task) return;
       this.running += 1;
       try {
         await this.process(task.jobId, task);
+      } catch (error) {
+        this.metrics.increment('worker_loop_errors');
+        this.failUnprocessed(task.jobId, error);
+      }
+      try {
         await this.queue.ack?.(task);
+      } catch {
+        // The job is already settled or scheduled for retry, so a failed ack
+        // must not change its state; a redelivered task is skipped.
+        this.metrics.increment('worker_loop_errors');
       } finally {
         this.running -= 1;
       }
     }
+  }
+
+  private failUnprocessed(jobId: string, error: unknown): void {
+    const job = this.store.getJob(jobId);
+    if (!job || job.state === 'cancelled' || job.state === 'succeeded' || job.state === 'failed') return;
+    this.store.fail(jobId, this.toJobError(error));
+    this.metrics.increment('jobs_failed');
   }
 
   private async process(jobId: string, task?: { dispatchId?: string; dispatchPublished?: boolean }): Promise<void> {
@@ -280,4 +307,8 @@ export class WorkerPool {
       retryable: true,
     };
   }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }

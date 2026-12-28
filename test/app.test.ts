@@ -3,6 +3,9 @@ import { describe, expect, it, afterEach } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import { MockLensAdapter } from '../src/adapters/mock-lens-adapter.js';
 import { buildApp } from '../src/http/app.js';
+import { InMemoryJobQueue } from '../src/queue/in-memory-queue.js';
+import type { QueueTask } from '../src/queue/types.js';
+import type { JobPersistence } from '../src/storage/job-store.js';
 import { representativePng } from './image-fixture.js';
 
 const pngBytes = representativePng(256, 192);
@@ -501,6 +504,64 @@ describe('HTTP API', () => {
     expect((await waitForJob(app, firstJob)).status).toBe('succeeded');
     expect((await waitForJob(app, secondJob)).status).toBe('succeeded');
     expect(adapter.calls).toBe(1);
+  });
+
+  it('reports recovered worker-loop errors and failed durable writes on /metrics', async () => {
+    class RejectingOnceQueue extends InMemoryJobQueue {
+      private failNextDequeue = true;
+
+      public override async dequeue(): Promise<QueueTask | undefined> {
+        if (this.failNextDequeue) {
+          this.failNextDequeue = false;
+          throw new Error('redis connection lost');
+        }
+        return super.dequeue();
+      }
+    }
+    let failNextSave = false;
+    const persistence: JobPersistence = {
+      hydrate: async () => ({ jobs: [], batches: [] }),
+      saveJob: async () => {
+        if (failNextSave) {
+          failNextSave = false;
+          throw new Error('redis write failed');
+        }
+      },
+      saveBatch: async () => undefined,
+      deleteJob: async () => undefined,
+      deleteBatch: async () => undefined,
+      flush: async () => undefined,
+      close: async () => undefined,
+    };
+    const app = buildApp({
+      config: testConfig({ RETRY_BASE_MS: '1' }),
+      queue: new RejectingOnceQueue(10),
+      persistence,
+    });
+    apps.push(app);
+    const upload = multipart([{ name: 'image', bytes: pngBytes, mime: 'image/png' }]);
+    const search = () => app.inject({
+      method: 'POST',
+      url: '/v1/search',
+      headers: { 'content-type': upload.contentType },
+      payload: upload.body,
+    });
+
+    const before = await app.inject({ method: 'GET', url: '/metrics' });
+    expect(before.body).toContain('lens_persistence_failures_total 0\n');
+
+    failNextSave = true;
+    const rejected = await search();
+    expect(rejected.statusCode).toBe(500);
+    expect(rejected.json()).toEqual({ error: { code: 'internal_error', message: 'Internal server error.' } });
+
+    // The worker survived its rejected dequeue, so the retried request completes.
+    const accepted = await search();
+    expect(accepted.statusCode).toBe(200);
+
+    const after = await app.inject({ method: 'GET', url: '/metrics' });
+    expect(after.body).toContain('# TYPE lens_worker_loop_errors_total counter\nlens_worker_loop_errors_total 1\n');
+    expect(after.body).toContain('# TYPE lens_persistence_failures_total counter\nlens_persistence_failures_total 1\n');
   });
 
   it('scopes image resources to the authenticated API principal and rejects URL API keys by default', async () => {
