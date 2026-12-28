@@ -65,8 +65,15 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
   const queue = options.queue ?? createQueue(config);
   const imageStore = options.imageStore ?? createImageStore(config);
   const persistence = options.persistence ?? createPersistence(config);
-  const store = new JobStore(config.maxJobRecords, config.jobRetentionMs, Date.now, persistence, imageStore);
   const metrics = new Metrics();
+  const store = new JobStore(
+    config.maxJobRecords,
+    config.jobRetentionMs,
+    Date.now,
+    persistence,
+    imageStore,
+    () => metrics.increment('persistence_failures'),
+  );
   const cache = new MemoryResultCache<SerpApiResponse>(config.cacheTtlMs, config.cacheMaxEntries);
   const workers = new WorkerPool(
     config.workerConcurrency,

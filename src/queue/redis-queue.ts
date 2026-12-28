@@ -40,8 +40,8 @@ export class RedisJobQueue implements JobQueue {
         const item = await this.blocker.brpop(this.key, 1);
         if (!item) continue;
         this.localDepth = Math.max(0, this.localDepth - 1);
-        const parsed = JSON.parse(item[1]) as QueueTask;
-        if (!parsed || typeof parsed.jobId !== 'string') continue;
+        const parsed = parseTask(item[1]);
+        if (!parsed) continue;
         return parsed;
       }
       return undefined;
@@ -59,6 +59,15 @@ export class RedisJobQueue implements JobQueue {
 
   public size(): number {
     return this.localDepth;
+  }
+}
+
+function parseTask(raw: string): QueueTask | undefined {
+  try {
+    const parsed = JSON.parse(raw) as QueueTask | null;
+    return parsed && typeof parsed.jobId === 'string' ? parsed : undefined;
+  } catch {
+    return undefined;
   }
 }
 

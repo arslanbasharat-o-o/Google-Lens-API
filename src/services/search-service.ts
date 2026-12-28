@@ -1,5 +1,5 @@
-import { QueueFullError } from '../domain/errors.js';
-import type { ImagePayload, SearchOptions, SerpApiResponse } from '../domain/types.js';
+import { ServiceError } from '../domain/errors.js';
+import type { ImagePayload, JobError, SearchOptions, SerpApiResponse } from '../domain/types.js';
 import { buildCacheKey } from './hash.js';
 import { Metrics } from './metrics.js';
 import type { ResultCache } from './cache.js';
@@ -31,30 +31,27 @@ export class SearchService {
       stored.imageId,
       principal,
     );
-    this.store.setCacheKey(job.id, cacheKey);
-    // A request is not accepted until the job, batch membership, image lease,
-    // and cache key are durably persisted. This also makes a crash between
-    // admission and the local dispatcher recoverable from Redis on restart.
-    await this.store.flush();
-    const cached = options.noCache ? undefined : this.cache.get(cacheKey);
-    if (cached) {
-      this.metrics.increment('cache_hits');
-      this.store.succeed(job.id, this.withCachedMetadata(cached, job.id));
-      return this.store.requireJob(job.id);
-    }
     try {
+      this.store.setCacheKey(job.id, cacheKey);
+      // A request is not accepted until the job, batch membership, image lease,
+      // and cache key are durably persisted. This also makes a crash between
+      // admission and the local dispatcher recoverable from Redis on restart.
+      await this.store.flush();
+      const cached = options.noCache ? undefined : this.cache.get(cacheKey);
+      if (cached) {
+        this.metrics.increment('cache_hits');
+        this.store.succeed(job.id, this.withCachedMetadata(cached, job.id));
+        return this.store.requireJob(job.id);
+      }
       await this.workers.submit(job.id);
       this.metrics.increment('jobs_submitted');
       return job;
     } catch (error) {
-      if (error instanceof QueueFullError) {
-        this.store.fail(job.id, {
-          code: error.code,
-          message: error.message,
-          retryable: true,
-        });
-        await this.store.flush();
-      }
+      // The caller is told this request failed, so the job must not stay
+      // queued: it would hold its image lease and batch open forever and be
+      // re-run by restart recovery.
+      this.store.fail(job.id, toAdmissionError(error));
+      await this.store.flush().catch(() => undefined);
       throw error;
     }
   }
@@ -71,4 +68,17 @@ export class SearchService {
       },
     };
   }
+}
+
+function toAdmissionError(error: unknown): JobError {
+  if (error instanceof ServiceError) {
+    return { code: error.code, message: error.message, retryable: error.retryable };
+  }
+  // Infrastructure messages can name internal hosts, and job errors are
+  // visible to API clients.
+  return {
+    code: 'admission_failed',
+    message: 'The search job could not be queued; retry the request.',
+    retryable: true,
+  };
 }
