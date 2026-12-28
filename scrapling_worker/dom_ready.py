@@ -43,6 +43,11 @@ async def prepare_dom_navigation(page: Any) -> None:
     page._lens_dom_navigation = True
 
 
+async def prepare_proxy_navigation(page: Any) -> None:
+    await prepare_dom_navigation(page)
+    await page.route("**/*", _safe_route_handler)
+
+
 class DomReadySession(AsyncStealthySession):
     async def _wait_for_page_stability(self, page: Any, load_dom: bool, network_idle: bool) -> None:
         # 0.4.15 waits for `load` even with network_idle=False. Our explicit
