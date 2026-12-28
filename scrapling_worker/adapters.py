@@ -85,19 +85,37 @@ class PreemptiveProxyForwarder:
         else:
             self.auth_header = None
         self._server: asyncio.Server | None = None
+        self._clients: dict[asyncio.Task[None], asyncio.StreamWriter] = {}
         self.port: int | None = None
 
     async def start(self) -> str:
-        self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
+        self._server = await asyncio.start_server(self._accept_client, "127.0.0.1", 0)
         self.port = self._server.sockets[0].getsockname()[1]
         return f"http://127.0.0.1:{self.port}"
 
+    def _accept_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self._server is None or not self._server.is_serving():
+            writer.close()
+            return
+        task = asyncio.create_task(self._handle_client(reader, writer))
+        self._clients[task] = writer
+        task.add_done_callback(self._clients.pop)
+
     async def close(self) -> None:
-        if self._server is not None:
-            self._server.close()
-            with suppress(Exception):
-                await self._server.wait_closed()
-            self._server = None
+        server = self._server
+        if server is not None:
+            server.close()
+            # Python 3.12 waits for accepted connections in Server.wait_closed().
+            # Chrome can keep these tunnels open while the adapter is closing.
+            clients = tuple(self._clients.items())
+            for task, writer in clients:
+                writer.close()
+                if not task.cancelling():
+                    task.cancel()
+            await asyncio.gather(*(task for task, _ in clients), return_exceptions=True)
+            await server.wait_closed()
+            if self._server is server:
+                self._server = None
 
     @staticmethod
     async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -191,12 +209,6 @@ class ScraplingLensAdapter:
                 "Google Chrome is unavailable to the Scrapling browser worker",
                 retryable=True,
             ) from exc
-
-        # Warm Google's Lens entry page opportunistically without failing readiness if proxy is slow
-        with suppress(Exception):
-            session = await self._ensure_session()
-            async with asyncio.timeout(10):
-                await session.fetch(self.config.target_url)
 
     async def search(self, job: StreamJob, image_path: Path) -> LensPageSnapshot:
         deadline = time.monotonic() + self.config.browser_timeout_ms / 1000
@@ -474,7 +486,7 @@ class ScraplingLensAdapter:
             self._flagged_challenge = False
 
         if self._session is None:
-            from .dom_ready import DomReadySession, prepare_dom_navigation
+            from .dom_ready import DomReadySession, prepare_dom_navigation, prepare_proxy_navigation
 
             session_kwargs: dict[str, Any] = {
                 "max_pages": self.config.max_pages,
@@ -492,7 +504,10 @@ class ScraplingLensAdapter:
             }
             if self.config.proxy_url:
                 rotated = rotate_proxy_session(self.config.proxy_url)
-                if rotated and "anyip.io" in rotated:
+                is_evomi = bool(rotated and urlparse(rotated).hostname == "core-residential.evomi.com")
+                if is_evomi:
+                    session_kwargs["page_setup"] = prepare_proxy_navigation
+                if rotated and ("anyip.io" in rotated or is_evomi):
                     self._forwarder = PreemptiveProxyForwarder(rotated)
                     session_kwargs["proxy"] = await self._forwarder.start()
                 else:
@@ -516,6 +531,8 @@ def rotate_proxy_session(proxy_url: str | None) -> str | None:
     token = secrets.token_hex(5)
     if "session_" in proxy_url:
         return re.sub(r"session_[a-zA-Z0-9_-]+", f"session_{token}", proxy_url)
+    if "session-" in proxy_url:
+        return re.sub(r"session-[a-zA-Z0-9]+", f"session-{secrets.token_hex(4)}", proxy_url)
     if "anyip.io" in proxy_url:
         return re.sub(r":([^:@]+)@(portal\.anyip\.io|[^:]+:\d+)", rf",session_{token}:\1@\2", proxy_url)
     return proxy_url

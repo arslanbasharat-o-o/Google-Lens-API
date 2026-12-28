@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.0.24] - 2026-12-28
+
+- Close active proxy tunnels when the worker shuts down and route supported residential proxy connections through the existing forwarder.
+- Keep readiness checks local until a search is requested.
+
 ## [1.0.23] - 2026-11-03
 
 - Keep the Scrapling worker heartbeat refreshed on an independent async task while a browser search is running, so a slow but active search no longer makes `/readyz` falsely report that no healthy worker is available.

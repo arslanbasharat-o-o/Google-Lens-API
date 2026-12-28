@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 from scrapling.parser import Selector
 
-from scrapling_worker.adapters import AdapterError, ScraplingLensAdapter
+from scrapling_worker.adapters import AdapterError, PreemptiveProxyForwarder, ScraplingLensAdapter
 from scrapling_worker.config import WorkerConfig
 from scrapling_worker.contract import SearchOptions, StreamJob
 
@@ -246,6 +246,44 @@ async def test_live_readiness_reports_unusable_chrome(monkeypatch: pytest.Monkey
     assert raised.value.retryable is True
 
 
+@pytest.mark.asyncio
+async def test_live_readiness_does_not_start_an_upstream_browser_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scrapling_worker.browser_smoke
+
+    checks = []
+
+    async def check_browser(*, timeout_ms: int) -> None:
+        checks.append(timeout_ms)
+
+    async def start_session() -> None:
+        pytest.fail("Readiness must not open Google before a search job")
+
+    monkeypatch.setattr(scrapling_worker.browser_smoke, "check_browser", check_browser)
+    adapter = ScraplingLensAdapter(_live_config())
+    monkeypatch.setattr(adapter, "_ensure_session", start_session)
+
+    await adapter.check_ready()
+
+    assert checks
+
+
+@pytest.mark.asyncio
+async def test_forwarder_close_releases_a_connected_browser() -> None:
+    forwarder = PreemptiveProxyForwarder("http://user:pass@127.0.0.1:8080")
+    await forwarder.start()
+    reader, writer = await asyncio.open_connection("127.0.0.1", forwarder.port)
+    try:
+        # Leave the connection open without sending the request line.
+        await asyncio.wait_for(forwarder.close(), timeout=1)
+        assert await asyncio.wait_for(reader.read(), timeout=1) == b""
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await asyncio.wait_for(forwarder.close(), timeout=1)
+
+
 def test_proxy_normalization() -> None:
     from scrapling_worker.config import normalize_proxy_url
 
@@ -303,13 +341,19 @@ async def test_navigation_failure_discards_session_without_hidden_retries(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("proxy", "uses_forwarder"),
+    [
+        ("http://user:pass@proxy.example.com:8080", False),
+        ("http://user:pass@core-residential.evomi.com:1000", True),
+    ],
+)
 async def test_adapter_passes_proxy_and_stealth_options_to_scrapling(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proxy: str, uses_forwarder: bool
 ) -> None:
     import scrapling_worker.dom_ready
 
     monkeypatch.setattr(scrapling_worker.dom_ready, "DomReadySession", FakeStealthySession)
-    proxy = "http://user:pass@proxy.example.com:8080"
     cfg = WorkerConfig(
         mode="live",
         live_enabled=True,
@@ -325,7 +369,12 @@ async def test_adapter_passes_proxy_and_stealth_options_to_scrapling(
         await adapter.search(StreamJob("job-1", "image-1", SearchOptions()), image)
 
     kwargs = FakeStealthySession.instances[-1].kwargs
-    assert kwargs.get("proxy") == proxy
+    if uses_forwarder:
+        assert kwargs["proxy"].startswith("http://127.0.0.1:")
+        assert kwargs["page_setup"] is scrapling_worker.dom_ready.prepare_proxy_navigation
+    else:
+        assert kwargs["proxy"] == proxy
+        assert kwargs["page_setup"] is scrapling_worker.dom_ready.prepare_dom_navigation
     assert kwargs.get("google_search") is True
     assert kwargs.get("disable_resources") is False
     assert kwargs.get("block_webrtc") is True
@@ -339,6 +388,10 @@ def test_rotate_proxy_session() -> None:
     assert rotate_proxy_session(None) is None
     plain = "http://user:pass@127.0.0.1:8080"
     assert rotate_proxy_session(plain) == plain
+
+    evomi = "http://user-session-original:pass@proxy.example.test:8080"
+    rotated_evomi = rotate_proxy_session(evomi)
+    assert rotated_evomi != evomi and "session-" in rotated_evomi
 
     anyip_with_session = "http://user,session_orig123:pass@portal.anyip.io:1080"
     rotated1 = rotate_proxy_session(anyip_with_session)
