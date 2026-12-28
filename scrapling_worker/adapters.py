@@ -531,6 +531,8 @@ def rotate_proxy_session(proxy_url: str | None) -> str | None:
     token = secrets.token_hex(5)
     if "session_" in proxy_url:
         return re.sub(r"session_[a-zA-Z0-9_-]+", f"session_{token}", proxy_url)
+    if "session-" in proxy_url:
+        return re.sub(r"session-[a-zA-Z0-9]+", f"session-{secrets.token_hex(4)}", proxy_url)
     if "anyip.io" in proxy_url:
         return re.sub(r":([^:@]+)@(portal\.anyip\.io|[^:]+:\d+)", rf",session_{token}:\1@\2", proxy_url)
     return proxy_url

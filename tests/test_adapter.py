@@ -389,6 +389,10 @@ def test_rotate_proxy_session() -> None:
     plain = "http://user:pass@127.0.0.1:8080"
     assert rotate_proxy_session(plain) == plain
 
+    evomi = "http://user-session-original:pass@proxy.example.test:8080"
+    rotated_evomi = rotate_proxy_session(evomi)
+    assert rotated_evomi != evomi and "session-" in rotated_evomi
+
     anyip_with_session = "http://user,session_orig123:pass@portal.anyip.io:1080"
     rotated1 = rotate_proxy_session(anyip_with_session)
     assert rotated1 is not None
