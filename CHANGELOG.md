@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.25
+
+- Update the worker certificate bundle to address the reported trust-store advisories.
+
 ## [1.0.24] - 2026-12-28
 
 - Close active proxy tunnels when the worker shuts down and route supported residential proxy connections through the existing forwarder.
