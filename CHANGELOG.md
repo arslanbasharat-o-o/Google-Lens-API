@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.26 - 2026-12-31
+
+- Route Evomi's default US entry (`core-residential.evomi.com`, `rp.evomi.com`, `entry.evomi-proxy.com`, `entry-us.evomi-proxy.com`) through `entry-eu.evomi-proxy.com`, whose residential exits are far less challenged by Google Lens; override with `EVOMI_PROXY_ENTRY_HOST`.
+- Pin each fresh Evomi sticky session with one sequential warm-up request before Chrome starts, preventing concurrent first connections from receiving different exit IPs that triggered Google Lens HTTP 429 human-verification challenges.
+- Remove the Evomi-only route handler that aborted image and font loads, restoring normal browser fingerprinting and preventing stalled Lens pages.
+- Keep rotating to a fresh warmed session after a challenge so blocked exits recover quickly, with up to four bounded browser attempts per proxied search.
+- Bound each browser attempt so a stalled residential-proxy navigation is abandoned and retried instead of consuming the whole search deadline.
+
 ## 1.0.25
 
 - Update the worker certificate bundle to address the reported trust-store advisories.

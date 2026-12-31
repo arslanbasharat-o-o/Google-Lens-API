@@ -303,9 +303,36 @@ def test_proxy_normalization() -> None:
     p4 = "http://user:pass@127.0.0.1:8080"
     assert normalize_proxy_url(p4) == "http://user:pass@127.0.0.1:8080"
 
+    # Evomi's stale/US entry is routed through the clean EU entry gateway.
+    evomi = "http://user:pass_country-US_session-abcdef12@core-residential.evomi.com:1000"
+    assert normalize_proxy_url(evomi) == (
+        "http://user:pass_country-US_session-abcdef12@entry-eu.evomi-proxy.com:1000"
+    )
+    assert normalize_proxy_url(
+        evomi, {"EVOMI_PROXY_ENTRY_HOST": "entry-us.evomi-proxy.com"}
+    ).endswith("@entry-us.evomi-proxy.com:1000")
+    assert normalize_proxy_url(evomi, {"EVOMI_PROXY_ENTRY_HOST": ""}) == evomi
+    custom = "http://user:pass@entry-eu.evomi-proxy.com:1000"
+    assert normalize_proxy_url(custom) == custom
+
     # None and empty
     assert normalize_proxy_url(None) is None
     assert normalize_proxy_url("   ") is None
+
+    # Worker configuration applies the same Evomi entry rewrite and override.
+    cfg = WorkerConfig.from_env({
+        "SCRAPLING_PROXY_URL": evomi,
+    })
+    assert cfg.proxy_url == (
+        "http://user:pass_country-US_session-abcdef12@entry-eu.evomi-proxy.com:1000"
+    )
+    cfg_override = WorkerConfig.from_env({
+        "SCRAPLING_PROXY_URL": evomi,
+        "EVOMI_PROXY_ENTRY_HOST": "entry-us.evomi-proxy.com",
+    })
+    assert cfg_override.proxy_url == (
+        "http://user:pass_country-US_session-abcdef12@entry-us.evomi-proxy.com:1000"
+    )
 
 
 @pytest.mark.asyncio
@@ -351,9 +378,16 @@ async def test_navigation_failure_discards_session_without_hidden_retries(
 async def test_adapter_passes_proxy_and_stealth_options_to_scrapling(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proxy: str, uses_forwarder: bool
 ) -> None:
+    import scrapling_worker.adapters
     import scrapling_worker.dom_ready
 
     monkeypatch.setattr(scrapling_worker.dom_ready, "DomReadySession", FakeStealthySession)
+    warmed: list[str | None] = []
+
+    async def fake_warm(proxy_url: str | None) -> None:
+        warmed.append(proxy_url)
+
+    monkeypatch.setattr(scrapling_worker.adapters, "warm_sticky_proxy_session", fake_warm)
     cfg = WorkerConfig(
         mode="live",
         live_enabled=True,
@@ -371,15 +405,107 @@ async def test_adapter_passes_proxy_and_stealth_options_to_scrapling(
     kwargs = FakeStealthySession.instances[-1].kwargs
     if uses_forwarder:
         assert kwargs["proxy"].startswith("http://127.0.0.1:")
-        assert kwargs["page_setup"] is scrapling_worker.dom_ready.prepare_proxy_navigation
+        assert len(warmed) >= 1 and warmed[0] is not None
+        assert "core-residential.evomi.com" in warmed[0]
     else:
         assert kwargs["proxy"] == proxy
-        assert kwargs["page_setup"] is scrapling_worker.dom_ready.prepare_dom_navigation
+        assert warmed == []
+    assert kwargs["page_setup"] is scrapling_worker.dom_ready.prepare_dom_navigation
     assert kwargs.get("google_search") is True
     assert kwargs.get("disable_resources") is False
     assert kwargs.get("block_webrtc") is True
     assert kwargs.get("real_chrome") is True
     await adapter.close()
+
+
+@pytest.mark.asyncio
+async def test_evomi_session_is_warmed_before_browser_start(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import scrapling_worker.adapters
+    import scrapling_worker.dom_ready
+
+    order: list[str] = []
+
+    class RecordingSession(FakeStealthySession):
+        async def __aenter__(self) -> "RecordingSession":
+            order.append("browser")
+            return self
+
+    async def fake_warm(proxy_url: str | None) -> None:
+        order.append("warm")
+        assert proxy_url is not None and "session-" in proxy_url
+
+    monkeypatch.setattr(scrapling_worker.dom_ready, "DomReadySession", RecordingSession)
+    monkeypatch.setattr(scrapling_worker.adapters, "warm_sticky_proxy_session", fake_warm)
+    adapter = ScraplingLensAdapter(WorkerConfig(
+        mode="live", live_enabled=True, live_authorized=True, browser_timeout_ms=1000,
+        proxy_url="http://user:pass_country-US_session-abcdef12@core-residential.evomi.com:1000",
+    ))
+    image = tmp_path / "image-1"
+    image.write_bytes(b"\x89PNG\r\n\x1a\npng")
+    with pytest.raises(AdapterError):
+        await adapter.search(StreamJob("job-1", "image-1", SearchOptions()), image)
+    assert order[:2] == ["warm", "browser"]
+    await adapter.close()
+
+
+def test_warm_proxy_session_builds_preemptive_connect_authorization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import scrapling_worker.adapters
+
+    calls: dict[str, Any] = {}
+
+    class FakeResponse:
+        status = 200
+
+        def read(self, _limit: int) -> bytes:
+            return b"203.0.113.10"
+
+    class FakeHTTPSConnection:
+        def __init__(self, host: str, port: int, timeout: float, context: Any) -> None:
+            calls["proxy"] = (host, port, timeout)
+
+        def set_tunnel(self, host: str, port: int, headers: dict[str, str] | None = None) -> None:
+            calls["tunnel"] = (host, port, headers or {})
+
+        def request(self, method: str, path: str, headers: dict[str, str] | None = None) -> None:
+            calls["request"] = (method, path, headers or {})
+
+        def getresponse(self) -> FakeResponse:
+            return FakeResponse()
+
+        def close(self) -> None:
+            calls["closed"] = True
+
+    monkeypatch.setattr(scrapling_worker.adapters.http.client, "HTTPSConnection", FakeHTTPSConnection)
+    scrapling_worker.adapters._warm_proxy_session_sync(
+        "http://user:p%40ss@core-residential.evomi.com:1000",
+        "https://ip.evomi.com/s",
+        5.0,
+    )
+    assert calls["proxy"] == ("core-residential.evomi.com", 1000, 5.0)
+    tunnel_host, tunnel_port, tunnel_headers = calls["tunnel"]
+    assert (tunnel_host, tunnel_port) == ("ip.evomi.com", 443)
+    assert tunnel_headers["Proxy-Authorization"].startswith("Basic ")
+    assert calls["request"][0:2] == ("GET", "/s")
+    assert calls["closed"] is True
+
+
+@pytest.mark.asyncio
+async def test_non_evomi_proxy_is_not_warmed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import scrapling_worker.adapters
+
+    def fail_warm(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("non-Evomi proxy must not be warmed")
+
+    monkeypatch.setattr(scrapling_worker.adapters, "_warm_proxy_session_sync", fail_warm)
+    await scrapling_worker.adapters.warm_sticky_proxy_session("http://user:pass@portal.anyip.io:1080")
+    assert scrapling_worker.adapters.is_evomi_proxy_url("http://user:pass@core-residential.evomi.com:1000")
+    assert scrapling_worker.adapters.is_evomi_proxy_url("http://user:pass@rp.evomi.com:1000")
+    assert scrapling_worker.adapters.is_evomi_proxy_url("http://user:pass@entry-eu.evomi-proxy.com:1000")
+    assert not scrapling_worker.adapters.is_evomi_proxy_url("http://user:pass@portal.anyip.io:1080")
 
 
 def test_rotate_proxy_session() -> None:

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import http.client
+import os
 import re
 import secrets
+import ssl
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -19,6 +22,10 @@ from .contract import StreamJob
 from .parser import LensPageSnapshot, snapshot_from_page
 
 CLOSE_TIMEOUT_SECONDS = 5.0
+EVOMI_PROXY_DOMAIN_SUFFIXES = (".evomi.com", ".evomi-proxy.com")
+DEFAULT_SESSION_WARM_URL = "https://ip.evomi.com/s"
+SESSION_WARM_TIMEOUT_SECONDS = 10.0
+MAX_ATTEMPT_TIMEOUT_SECONDS = 30.0
 
 
 class AdapterError(RuntimeError):
@@ -173,6 +180,76 @@ class PreemptiveProxyForwarder:
                 with suppress(Exception):
                     up_writer.close()
                     await up_writer.wait_closed()
+
+
+def is_evomi_proxy_url(proxy_url: str | None) -> bool:
+    if not proxy_url:
+        return False
+    hostname = (urlparse(proxy_url).hostname or "").lower()
+    return hostname == "evomi.com" or hostname.endswith(EVOMI_PROXY_DOMAIN_SUFFIXES)
+
+
+def _warm_proxy_session_sync(proxy_url: str, warm_url: str, timeout_seconds: float) -> None:
+    """Bind a fresh sticky proxy session with one sequential request.
+
+    Evomi allocates an exit IP lazily. Several concurrent connections arriving
+    with a brand-new session token can each receive a different IP, which makes
+    Google see inconsistent client addresses and return HTTP 429 / a human
+    verification page. One completed request before Chrome starts fixes the
+    session's exit IP for the browser's parallel connections.
+    """
+    proxy = urlparse(proxy_url)
+    target = urlparse(warm_url)
+    if proxy.scheme != "http" or not proxy.hostname:
+        raise ValueError("the sticky proxy URL must use HTTP with a hostname")
+    if target.scheme != "https" or not target.hostname:
+        raise ValueError("the session warm-up URL must use HTTPS")
+
+    username = unquote(proxy.username or "")
+    password = unquote(proxy.password or "")
+    auth_header: dict[str, str] = {}
+    if username:
+        credentials = f"{username}:{password}".encode("utf-8")
+        auth_header["Proxy-Authorization"] = "Basic " + base64.b64encode(credentials).decode("ascii")
+
+    request_headers = {"User-Agent": "Mozilla/5.0", "Accept": "*/*", "Connection": "close"}
+    connection = http.client.HTTPSConnection(
+        proxy.hostname,
+        proxy.port or 80,
+        timeout=timeout_seconds,
+        context=ssl.create_default_context(),
+    )
+    try:
+        connection.set_tunnel(
+            target.hostname,
+            target.port or 443,
+            headers={**auth_header, **request_headers},
+        )
+        path = target.path or "/"
+        if target.query:
+            path = f"{path}?{target.query}"
+        connection.request("GET", path, headers=request_headers)
+        response = connection.getresponse()
+        response.read(1024)
+        if response.status >= 400:
+            raise RuntimeError(f"proxy session warm-up returned HTTP {response.status}")
+    finally:
+        connection.close()
+
+
+async def warm_sticky_proxy_session(proxy_url: str | None) -> None:
+    if not is_evomi_proxy_url(proxy_url):
+        return
+    assert proxy_url is not None
+    warm_url = os.environ.get("EVOMI_SESSION_WARM_URL", DEFAULT_SESSION_WARM_URL).strip() or DEFAULT_SESSION_WARM_URL
+    try:
+        await asyncio.to_thread(_warm_proxy_session_sync, proxy_url, warm_url, SESSION_WARM_TIMEOUT_SECONDS)
+    except Exception as exc:
+        raise AdapterError(
+            "lens_loading",
+            f"the residential proxy session could not be pinned before browser startup: {exc}",
+            retryable=True,
+        ) from exc
 
 
 class ScraplingLensAdapter:
@@ -395,13 +472,23 @@ class ScraplingLensAdapter:
             except Exception as exc:
                 action_error = AdapterError("lens_browser", f"the Lens browser operation failed: {exc}", retryable=True)
 
-        max_attempts = 3 if self.config.proxy_url else 1
+        max_attempts = 4 if self.config.proxy_url else 1
         for attempt in range(max_attempts):
             action_error = None
             last_state = {}
             try:
+                if deadline - time.monotonic() <= 0.05:
+                    raise AdapterError(
+                        "lens_loading",
+                        "the Lens search exhausted its total browser deadline",
+                        retryable=True,
+                    )
                 session = await self._ensure_session()
-                page = await session.fetch(self.config.target_url, page_action=page_action)
+                attempt_timeout = min(deadline - time.monotonic(), MAX_ATTEMPT_TIMEOUT_SECONDS)
+                if attempt_timeout <= 0.05:
+                    raise TimeoutError
+                async with asyncio.timeout(attempt_timeout):
+                    page = await session.fetch(self.config.target_url, page_action=page_action)
                 if action_error is not None:
                     raise action_error
                 base_page = (
@@ -486,13 +573,16 @@ class ScraplingLensAdapter:
             self._flagged_challenge = False
 
         if self._session is None:
-            from .dom_ready import DomReadySession, prepare_dom_navigation, prepare_proxy_navigation
+            from .dom_ready import DomReadySession, prepare_dom_navigation
 
             session_kwargs: dict[str, Any] = {
                 "max_pages": self.config.max_pages,
                 "headless": self.config.headless,
                 "real_chrome": True,
-                "timeout": self.config.browser_timeout_ms,
+                "timeout": min(
+                    self.config.browser_timeout_ms,
+                    int(MAX_ATTEMPT_TIMEOUT_SECONDS * 1000),
+                ),
                 "load_dom": True,
                 "network_idle": False,
                 "google_search": True,
@@ -504,9 +594,9 @@ class ScraplingLensAdapter:
             }
             if self.config.proxy_url:
                 rotated = rotate_proxy_session(self.config.proxy_url)
-                is_evomi = bool(rotated and urlparse(rotated).hostname == "core-residential.evomi.com")
-                if is_evomi:
-                    session_kwargs["page_setup"] = prepare_proxy_navigation
+                is_evomi = is_evomi_proxy_url(rotated)
+                if rotated and is_evomi:
+                    await warm_sticky_proxy_session(rotated)
                 if rotated and ("anyip.io" in rotated or is_evomi):
                     self._forwarder = PreemptiveProxyForwarder(rotated)
                     session_kwargs["proxy"] = await self._forwarder.start()

@@ -10,26 +10,13 @@ from typing import Any
 from scrapling.fetchers import AsyncStealthySession
 
 
-_BLOCKED_RESOURCE_TYPES = {"image", "media", "font"}
-
-
-async def _safe_route_handler(route: Any) -> None:
-    try:
-        url = route.request.url.lower()
-        if "lens.google.com" in url or "upload" in url or "searchbyimage" in url:
-            await route.continue_()
-            return
-        if route.request.resource_type in _BLOCKED_RESOURCE_TYPES:
-            await route.abort()
-        else:
-            await route.continue_()
-    except Exception:
-        # Prevent Patchright Route.continue_ / Route.abort Assertion error when page or session closes
-        pass
-
-
 async def prepare_dom_navigation(page: Any) -> None:
-    """Use DOMContentLoaded for the initial navigation made by Scrapling."""
+    """Use DOMContentLoaded for the initial navigation made by Scrapling.
+
+    Do not install a route handler that blocks images or fonts here: Google's
+    risk checks treat missing assets and mismatched canvas/font metrics as an
+    automated-client signal, which increases Lens challenge (429) responses.
+    """
     if getattr(page, "_lens_dom_navigation", False):
         return
 
@@ -41,11 +28,6 @@ async def prepare_dom_navigation(page: Any) -> None:
 
     page.goto = goto
     page._lens_dom_navigation = True
-
-
-async def prepare_proxy_navigation(page: Any) -> None:
-    await prepare_dom_navigation(page)
-    await page.route("**/*", _safe_route_handler)
 
 
 class DomReadySession(AsyncStealthySession):

@@ -193,7 +193,7 @@ It uses Scrapling `AsyncStealthySession` 0.4.15 with installed Google Chrome.
 The worker keeps one session warm, then opens a new page for each image. The
 action selects Google's Lens `encoded_image` input, uploads the shared file,
 and waits for observable result, challenge, or empty states. Scrapling
-selectors parse the returned page. The worker supports authenticated residential and mobile proxies (via `SCRAPLING_PROXY_URL`) with session rotation on verification challenges, but does not use third-party CAPTCHA solvers, account profiles, or undocumented Google endpoints. Live
+selectors parse the returned page. The worker supports authenticated residential and mobile proxies (via `SCRAPLING_PROXY_URL`) with session rotation on verification challenges, but does not use third-party CAPTCHA solvers, account profiles, or undocumented Google endpoints. For Evomi, each fresh sticky session is pinned with one sequential warm-up request before Chrome starts, Evomi's default US entry hosts are routed through `entry-eu.evomi-proxy.com` (override with `EVOMI_PROXY_ENTRY_HOST`), and image/font loads are not blocked during navigation. Live
 mode is never used by the automated offline tests.
 
 If the page shows a CAPTCHA, robot check, unusual-traffic message, or human

@@ -32,7 +32,34 @@ def _env_int(value: str | None, default: int, *, minimum: int = 0, maximum: int 
     return result
 
 
-def normalize_proxy_url(value: str | None) -> str | None:
+DEFAULT_EVOMI_ENTRY_HOST = "entry-eu.evomi-proxy.com"
+EVOMI_US_ENTRY_HOSTS = {
+    "core-residential.evomi.com",
+    "rp.evomi.com",
+    "entry.evomi-proxy.com",
+    "entry-us.evomi-proxy.com",
+}
+
+
+def prefer_clean_evomi_entry(hostname: str, env: Mapping[str, str] | None = None) -> str:
+    """Route Evomi's default US entry through its EU entry gateway.
+
+    Evomi's geo-DNS sends this US-hosted worker to entry-us pools whose exits
+    are challenged by Google Lens far more often than the EU entry gateway.
+    ``EVOMI_PROXY_ENTRY_HOST`` overrides the entry host; an empty value keeps
+    the configured host unchanged.
+    """
+    normalized = hostname.strip().lower()
+    if normalized not in EVOMI_US_ENTRY_HOSTS:
+        return hostname
+    values = os.environ if env is None else env
+    override = values.get("EVOMI_PROXY_ENTRY_HOST")
+    if override is None:
+        return DEFAULT_EVOMI_ENTRY_HOST
+    return override.strip() or hostname
+
+
+def normalize_proxy_url(value: str | None, env: Mapping[str, str] | None = None) -> str | None:
     """Normalize and sanitize proxy URLs for Playwright/Chromium compatibility.
 
     Chromium does not support authenticated SOCKS5 proxies directly, but modern
@@ -49,6 +76,7 @@ def normalize_proxy_url(value: str | None) -> str | None:
     if colon_match:
         _, host, port, user, password = colon_match.groups()
         user = user.replace("|asn_701", "")
+        host = prefer_clean_evomi_entry(host, env)
         return f"http://{user}:{password}@{host}:{port}"
 
     if not re.match(r"^[a-zA-Z0-9+-.]+:\/\/", raw):
@@ -61,7 +89,8 @@ def normalize_proxy_url(value: str | None) -> str | None:
         password = parsed.password or ""
         auth = f"{user}:{password}@" if user or password else ""
         port = f":{parsed.port}" if parsed.port else ""
-        return f"{scheme}://{auth}{parsed.hostname}{port}"
+        host = prefer_clean_evomi_entry(parsed.hostname, env)
+        return f"{scheme}://{auth}{host}{port}"
 
     return raw
 
@@ -157,7 +186,7 @@ class WorkerConfig:
             or values.get("HTTP_PROXY")
             or values.get("HTTPS_PROXY")
         )
-        proxy_url = normalize_proxy_url(raw_proxy)
+        proxy_url = normalize_proxy_url(raw_proxy, values)
 
         browser_timeout_ms = _env_int(
             values.get("SCRAPLING_BROWSER_TIMEOUT_MS"), 35000, minimum=1000
